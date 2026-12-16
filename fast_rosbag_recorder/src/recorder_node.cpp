@@ -165,6 +165,11 @@ private:
   void onMessage(const std::string & topic_name, const std::string & type_name,
     const std::shared_ptr<rclcpp::SerializedMessage> & source) {
     received_.fetch_add(1, std::memory_order_relaxed);
+    if (topic_name == "/camera/fixed/image_raw/compressed") {
+      camera_fixed_received_.fetch_add(1, std::memory_order_relaxed);
+    } else if (topic_name == "/camera/rotating/image_raw/compressed") {
+      camera_rotating_received_.fetch_add(1, std::memory_order_relaxed);
+    }
     try {
       auto message = std::make_shared<SerializedBagMessage>();
       message->serialized_data = shareSerializedData(source);
@@ -235,6 +240,11 @@ private:
         }
         writer_->write(item.message);
         written_.fetch_add(1, std::memory_order_relaxed);
+        if (item.message->topic_name == "/camera/fixed/image_raw/compressed") {
+          camera_fixed_written_.fetch_add(1, std::memory_order_relaxed);
+        } else if (item.message->topic_name == "/camera/rotating/image_raw/compressed") {
+          camera_rotating_written_.fetch_add(1, std::memory_order_relaxed);
+        }
       } catch (const std::exception & error) {
         writer_errors_.fetch_add(1, std::memory_order_relaxed);
         RCLCPP_ERROR(get_logger(), "Bag writer error: %s", error.what());
@@ -250,10 +260,14 @@ private:
       total_depth = queue_size_;
     }
     RCLCPP_INFO(get_logger(),
-      "queues total=%zu/%zu camera=%zu imu=%zu sensors=%zu other=%zu received=%llu written=%llu dropped=%llu writer_errors=%llu",
+      "queues total=%zu/%zu camera=%zu imu=%zu sensors=%zu other=%zu received=%llu written=%llu fixed_rx=%llu fixed_written=%llu rotating_rx=%llu rotating_written=%llu dropped=%llu writer_errors=%llu",
       total_depth, queue_capacity_, depths[0], depths[1], depths[2], depths[3],
       static_cast<unsigned long long>(received_.load()),
       static_cast<unsigned long long>(written_.load()),
+      static_cast<unsigned long long>(camera_fixed_received_.load()),
+      static_cast<unsigned long long>(camera_fixed_written_.load()),
+      static_cast<unsigned long long>(camera_rotating_received_.load()),
+      static_cast<unsigned long long>(camera_rotating_written_.load()),
       static_cast<unsigned long long>(dropped_.load()),
       static_cast<unsigned long long>(writer_errors_.load()));
   }
@@ -279,6 +293,8 @@ private:
   std::thread writer_thread_;
   std::atomic<bool> stopping_{false};
   std::atomic<uint64_t> received_{0}, written_{0}, dropped_{0}, writer_errors_{0};
+  std::atomic<uint64_t> camera_fixed_received_{0}, camera_fixed_written_{0};
+  std::atomic<uint64_t> camera_rotating_received_{0}, camera_rotating_written_{0};
 };
 
 int main(int argc, char ** argv) {
