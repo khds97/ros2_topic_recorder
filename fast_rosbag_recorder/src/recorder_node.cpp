@@ -220,6 +220,7 @@ private:
         if (queue_size_ == 0 && stopping_.load()) break;
         item = popNextItem();
       }
+      try {
         if (item.is_topic) {
           if (registered_topics.find(item.topic.name) == registered_topics.end()) {
             writer_->create_topic(item.topic);
