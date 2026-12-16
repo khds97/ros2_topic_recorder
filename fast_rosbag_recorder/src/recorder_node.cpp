@@ -16,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "rcutils/allocator.h"
@@ -75,6 +76,26 @@ public:
     discovery_period_ms_ = declare_parameter<int>("discovery_period_ms", 1000);
     queue_capacity_ = static_cast<std::size_t>(declare_parameter<int>("queue_capacity", 20000));
     executor_threads_ = declare_parameter<int>("executor_threads", 4);
+    const auto configured_topics = declare_parameter<std::vector<std::string>>(
+      "topics", {
+        "/camera/fixed/image_raw/compressed",
+        "/camera/rotating/image_raw/compressed",
+        "/imu/data_raw",
+        "/sensors",
+        "/dagger/policy_input",
+        "/dagger/policy_action",
+        "/dagger/policy_status"
+      });
+    for (const auto & topic : configured_topics) {
+      if (topic == "*") {
+        record_all_topics_ = true;
+        break;
+      }
+      if (!topic.empty()) allowed_topics_.insert(topic);
+    }
+    if (!record_all_topics_ && allowed_topics_.empty()) {
+      throw std::runtime_error("topics must contain at least one topic name (or \"*\")");
+    }
     if (executor_threads_ < 2) throw std::runtime_error("executor_threads must be at least 2");
     if (queue_capacity_ == 0) throw std::runtime_error("queue_capacity must be greater than zero");
 
@@ -100,8 +121,8 @@ public:
       std::bind(&FastRosbagRecorder::discoverTopics, this));
     stats_timer_ = create_wall_timer(
       std::chrono::seconds(2), std::bind(&FastRosbagRecorder::reportStats, this));
-    RCLCPP_INFO(get_logger(), "Recording discovered topics to %s (SQLite3, CDR, no compression)",
-      bag_uri_.c_str());
+    RCLCPP_INFO(get_logger(), "Recording %s topics to %s (SQLite3, CDR, no compression)",
+      record_all_topics_ ? "all discovered" : "allowlisted", bag_uri_.c_str());
     discoverTopics();
   }
   ~FastRosbagRecorder() override {
@@ -120,6 +141,7 @@ private:
     const auto graph = get_topic_names_and_types();
     for (const auto & entry : graph) {
       const auto & topic_name = entry.first;
+      if (!record_all_topics_ && allowed_topics_.find(topic_name) == allowed_topics_.end()) continue;
       if (entry.second.empty()) continue;
       const std::string type_name = entry.second.front();
       {
@@ -276,6 +298,8 @@ private:
   std::string bag_uri_;
   int discovery_period_ms_{1000};
   int executor_threads_{4};
+  bool record_all_topics_{false};
+  std::unordered_set<std::string> allowed_topics_;
   rclcpp::CallbackGroup::SharedPtr subscription_callback_group_;
   std::size_t queue_capacity_{20000};
   std::unique_ptr<rosbag2_cpp::writers::SequentialWriter> writer_;
