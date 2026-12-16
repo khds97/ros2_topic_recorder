@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -35,6 +36,7 @@ namespace {
 using SerializedBagMessage = rosbag2_storage::SerializedBagMessage;
 struct QueueItem {
   bool is_topic{false};
+  std::size_t queue_index{0};
   rosbag2_storage::TopicMetadata topic;
   std::shared_ptr<SerializedBagMessage> message;
 };
@@ -47,21 +49,22 @@ std::string makeBagUri(const std::string & root) {
   name << root << "/rosbag2_" << std::put_time(&tm_value, "%Y%m%d_%H%M%S");
   return name.str();
 }
-std::shared_ptr<rcutils_uint8_array_t> copySerializedData(
-  const rclcpp::SerializedMessage & source) {
-  const auto & input = source.get_rcl_serialized_message();
-  auto * raw = new rcutils_uint8_array_t;
-  *raw = rcutils_get_zero_initialized_uint8_array();
-  const auto allocator = rcutils_get_default_allocator();
-  if (rcutils_uint8_array_init(raw, input.buffer_length, &allocator) != RCUTILS_RET_OK) {
-    delete raw;
-    throw std::runtime_error("rcutils_uint8_array_init failed");
-  }
-  if (input.buffer_length > 0) std::memcpy(raw->buffer, input.buffer, input.buffer_length);
-  raw->buffer_length = input.buffer_length;
-  return std::shared_ptr<rcutils_uint8_array_t>(raw, [](rcutils_uint8_array_t * value) {
-    if (value) { rcutils_uint8_array_fini(value); delete value; }
-  });
+std::shared_ptr<rcutils_uint8_array_t> shareSerializedData(
+  const std::shared_ptr<rclcpp::SerializedMessage> & source) {
+  const auto & input = source->get_rcl_serialized_message();
+  auto * view = new rcutils_uint8_array_t{};
+  view->buffer = input.buffer;
+  view->buffer_length = input.buffer_length;
+  view->buffer_capacity = input.buffer_capacity;
+  view->allocator = input.allocator;
+  return std::shared_ptr<rcutils_uint8_array_t>(view,
+    [source](rcutils_uint8_array_t * value) { delete value; });
+}
+std::size_t queueIndexForTopic(const std::string & topic_name) {
+  if (topic_name.compare(0, 8, "/camera/") == 0) return 0;
+  if (topic_name.compare(0, 5, "/imu/") == 0) return 1;
+  if (topic_name == "/sensors") return 2;
+  return 3;
 }
 }  // namespace
 
@@ -164,26 +167,48 @@ private:
     received_.fetch_add(1, std::memory_order_relaxed);
     try {
       auto message = std::make_shared<SerializedBagMessage>();
-      message->serialized_data = copySerializedData(*source);
+      message->serialized_data = shareSerializedData(source);
       message->time_stamp = now().nanoseconds();
       message->topic_name = topic_name;
       QueueItem item;
+      item.queue_index = queueIndexForTopic(topic_name);
       item.message = std::move(message);
       if (!enqueue(std::move(item))) dropped_.fetch_add(1, std::memory_order_relaxed);
     } catch (const std::exception & error) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
-        "Queue copy failed for %s [%s]: %s", topic_name.c_str(), type_name.c_str(), error.what());
+        "Queue handoff failed for %s [%s]: %s", topic_name.c_str(), type_name.c_str(), error.what());
     }
   }
   bool enqueue(QueueItem item) {
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
-      if (stopping_.load() || queue_.size() >= queue_capacity_) return false;
-      queue_.push_back(std::move(item));
+      if (stopping_.load() || queue_size_ >= queue_capacity_) return false;
+      if (item.is_topic) topic_queue_.push_back(std::move(item));
+      else message_queues_[std::min(item.queue_index, message_queues_.size() - 1)].push_back(std::move(item));
+      ++queue_size_;
     }
     queue_condition_.notify_one();
     return true;
+  }
+  QueueItem popNextItem() {
+    if (!topic_queue_.empty()) {
+      QueueItem item = std::move(topic_queue_.front());
+      topic_queue_.pop_front();
+      --queue_size_;
+      return item;
+    }
+    for (std::size_t offset = 0; offset < message_queues_.size(); ++offset) {
+      const auto index = (next_queue_index_ + offset) % message_queues_.size();
+      if (!message_queues_[index].empty()) {
+        QueueItem item = std::move(message_queues_[index].front());
+        message_queues_[index].pop_front();
+        next_queue_index_ = (index + 1) % message_queues_.size();
+        --queue_size_;
+        return item;
+      }
+    }
+    throw std::runtime_error("popNextItem called with empty queues");
   }
   void writerLoop() {
     std::unordered_map<std::string, std::string> registered_topics;
@@ -191,12 +216,10 @@ private:
       QueueItem item;
       {
         std::unique_lock<std::mutex> lock(queue_mutex_);
-        queue_condition_.wait(lock, [this]() { return stopping_.load() || !queue_.empty(); });
-        if (queue_.empty() && stopping_.load()) break;
-        item = std::move(queue_.front());
-        queue_.pop_front();
+        queue_condition_.wait(lock, [this]() { return stopping_.load() || queue_size_ > 0; });
+        if (queue_size_ == 0 && stopping_.load()) break;
+        item = popNextItem();
       }
-      try {
         if (item.is_topic) {
           if (registered_topics.find(item.topic.name) == registered_topics.end()) {
             writer_->create_topic(item.topic);
@@ -218,10 +241,16 @@ private:
     }
   }
   void reportStats() {
-    std::size_t depth = 0;
-    { std::lock_guard<std::mutex> lock(queue_mutex_); depth = queue_.size(); }
-    RCLCPP_INFO(get_logger(), "queue=%zu/%zu received=%llu written=%llu dropped=%llu writer_errors=%llu",
-      depth, queue_capacity_,
+    std::array<std::size_t, 4> depths{};
+    std::size_t total_depth = 0;
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      for (std::size_t i = 0; i < message_queues_.size(); ++i) depths[i] = message_queues_[i].size();
+      total_depth = queue_size_;
+    }
+    RCLCPP_INFO(get_logger(),
+      "queues total=%zu/%zu camera=%zu imu=%zu sensors=%zu other=%zu received=%llu written=%llu dropped=%llu writer_errors=%llu",
+      total_depth, queue_capacity_, depths[0], depths[1], depths[2], depths[3],
       static_cast<unsigned long long>(received_.load()),
       static_cast<unsigned long long>(written_.load()),
       static_cast<unsigned long long>(dropped_.load()),
@@ -242,7 +271,10 @@ private:
   std::unordered_map<std::string, std::shared_ptr<rcpputils::SharedLibrary>> type_support_libraries_;
   std::mutex queue_mutex_;
   std::condition_variable queue_condition_;
-  std::deque<QueueItem> queue_;
+  std::deque<QueueItem> topic_queue_;
+  std::array<std::deque<QueueItem>, 4> message_queues_;
+  std::size_t queue_size_{0};
+  std::size_t next_queue_index_{0};
   std::thread writer_thread_;
   std::atomic<bool> stopping_{false};
   std::atomic<uint64_t> received_{0}, written_{0}, dropped_{0}, writer_errors_{0};
