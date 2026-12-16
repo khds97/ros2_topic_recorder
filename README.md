@@ -58,7 +58,7 @@ ros2 run fast_rosbag_recorder recorder_node --ros-args \
   -p 'topics:=[/imu/data_raw,/sensors]'
 ```
 
-To record every discovered topic, explicitly set `-p 'topics:=[*]'`. The recorder creates a timestamped bag directory under `output_dir`. Stop recording with Ctrl+C. Topics are discovered automatically while the node is running.
+To record every discovered topic, explicitly set `-p "topics:=['*']"`. The recorder creates a timestamped bag directory under `output_dir`. Stop recording with Ctrl+C. Topics are discovered automatically while the node is running.
 
 ## Inspect and replay
 
