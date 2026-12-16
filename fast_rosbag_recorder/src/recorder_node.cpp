@@ -20,7 +20,9 @@
 #include "rcutils/allocator.h"
 #include "rcutils/types/uint8_array.h"
 #include "rclcpp/rclcpp.hpp"
-#include "rclcpp/generic_subscription.hpp"
+#include "generic_subscription.hpp"
+#include "rosbag2_cpp/typesupport_helpers.hpp"
+#include "rcpputils/shared_library.hpp"
 #include "rclcpp/serialized_message.hpp"
 #include "rosbag2_cpp/converter_options.hpp"
 #include "rosbag2_cpp/storage_options.hpp"
@@ -127,13 +129,19 @@ private:
           RCLCPP_ERROR(get_logger(), "Queue full registering topic %s", topic_name.c_str());
           continue;
         }
-        auto subscription = create_generic_subscription(topic_name, type_name, qos,
+        auto type_support_library = rosbag2_cpp::get_typesupport_library(type_name, "rosidl_typesupport_cpp");
+        auto type_support = rosbag2_cpp::get_typesupport_handle(
+          type_name, "rosidl_typesupport_cpp", type_support_library);
+        auto subscription = std::make_shared<rosbag2_transport::GenericSubscription>(
+          get_node_base_interface().get(), *type_support, topic_name, qos,
           [this, topic_name, type_name](std::shared_ptr<rclcpp::SerializedMessage> message) {
             onMessage(topic_name, type_name, message);
           });
+        get_node_topics_interface()->add_subscription(subscription, nullptr);
         {
           std::lock_guard<std::mutex> lock(subscriptions_mutex_);
           subscriptions_.emplace(topic_name, subscription);
+          type_support_libraries_.emplace(topic_name, std::move(type_support_library));
         }
         RCLCPP_INFO(get_logger(), "Subscribed: %s [%s]", topic_name.c_str(), type_name.c_str());
       } catch (const std::exception & error) {
@@ -219,7 +227,8 @@ private:
   rclcpp::TimerBase::SharedPtr discovery_timer_;
   rclcpp::TimerBase::SharedPtr stats_timer_;
   std::mutex subscriptions_mutex_;
-  std::unordered_map<std::string, rclcpp::GenericSubscription::SharedPtr> subscriptions_;
+  std::unordered_map<std::string, rosbag2_transport::GenericSubscription::SharedPtr> subscriptions_;
+  std::unordered_map<std::string, std::shared_ptr<rcpputils::SharedLibrary>> type_support_libraries_;
   std::mutex queue_mutex_;
   std::condition_variable queue_condition_;
   std::deque<QueueItem> queue_;
