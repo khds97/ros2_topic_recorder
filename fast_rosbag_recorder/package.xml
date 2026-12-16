@@ -10,5 +10,6 @@
   <depend>rosbag2_cpp</depend>
   <depend>rosbag2_storage</depend>
   <depend>rcutils</depend>
+  <depend>rcpputils</depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>
