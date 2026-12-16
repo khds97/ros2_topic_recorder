@@ -5,7 +5,7 @@ A standalone, high-performance ROS 2 Foxy recorder written in C++. It discovers 
 ## Features
 
 - Generic subscriptions: message types do not need to be compiled into this package.
-- Periodic discovery of topics that appear after startup.
+- Periodic discovery of topics that appear after startup, restricted by a configurable topic allowlist by default.
 - Bounded in-memory queue separates DDS callbacks from disk I/O.
 - Reentrant subscription callback group serviced by a multi-threaded executor.
 - Dedicated single writer thread owns the rosbag2 writer (the rosbag2 writer is not accessed concurrently).
@@ -32,7 +32,7 @@ colcon build --symlink-install --packages-select fast_rosbag_recorder
 source install/setup.bash
 ```
 
-## Record all discovered topics
+## Record selected topics (default)
 
 ```bash
 mkdir -p ~/ros2_ws/bags
@@ -41,7 +41,24 @@ ros2 run fast_rosbag_recorder recorder_node --ros-args \
   -p queue_capacity:=20000
 ```
 
-The recorder creates a timestamped bag directory under `output_dir`. Stop recording with Ctrl+C. Topics are discovered automatically while the node is running.
+By default, the recorder subscribes only to the following topics:
+
+- `/camera/fixed/image_raw/compressed`
+- `/camera/rotating/image_raw/compressed`
+- `/imu/data_raw`
+- `/sensors`
+- `/dagger/policy_input`
+- `/dagger/policy_action`
+- `/dagger/policy_status`
+
+Override the list with the `topics` parameter when needed:
+
+```bash
+ros2 run fast_rosbag_recorder recorder_node --ros-args \
+  -p 'topics:=[/imu/data_raw,/sensors]'
+```
+
+To record every discovered topic, explicitly set `-p 'topics:=[*]'`. The recorder creates a timestamped bag directory under `output_dir`. Stop recording with Ctrl+C. Topics are discovered automatically while the node is running.
 
 ## Inspect and replay
 
@@ -58,6 +75,7 @@ ros2 bag play /home/ubuntu/ros2_ws/bags/rosbag2_YYYYMMDD_HHMMSS
 | `discovery_period_ms` | `1000` | Topic graph discovery interval |
 | `queue_capacity` | `20000` | Maximum number of queued topic/message events |
 | `executor_threads` | `4` | Number of ROS 2 executor threads (minimum 2) |
+| `topics` | Seven project topics | Topic allowlist. Set to `[*]` to record all discovered topics |
 
 ## Notes
 
