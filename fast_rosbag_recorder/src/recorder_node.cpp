@@ -20,6 +20,7 @@
 #include "rcutils/allocator.h"
 #include "rcutils/types/uint8_array.h"
 #include "rclcpp/rclcpp.hpp"
+#include "rclcpp/executors/multi_threaded_executor.hpp"
 #include "generic_subscription.hpp"
 #include "rosbag2_cpp/typesupport_helpers.hpp"
 #include "rcpputils/shared_library.hpp"
@@ -70,6 +71,8 @@ public:
     output_dir_ = declare_parameter<std::string>("output_dir", "/home/ubuntu/ros2_ws/bags");
     discovery_period_ms_ = declare_parameter<int>("discovery_period_ms", 1000);
     queue_capacity_ = static_cast<std::size_t>(declare_parameter<int>("queue_capacity", 20000));
+    executor_threads_ = declare_parameter<int>("executor_threads", 4);
+    if (executor_threads_ < 2) throw std::runtime_error("executor_threads must be at least 2");
     if (queue_capacity_ == 0) throw std::runtime_error("queue_capacity must be greater than zero");
 
     bag_uri_ = makeBagUri(output_dir_);
@@ -82,6 +85,12 @@ public:
     writer_ = std::make_unique<rosbag2_cpp::writers::SequentialWriter>();
     writer_->open(storage_options, converter_options);
     writer_thread_ = std::thread(&FastRosbagRecorder::writerLoop, this);
+
+    // Generic subscriptions share a reentrant callback group so a large image
+    // callback cannot serialize delivery of every other topic. The writer remains
+    // single-threaded because SequentialWriter is not thread-safe.
+
+    subscription_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
 
     discovery_timer_ = create_wall_timer(
       std::chrono::milliseconds(std::max(250, discovery_period_ms_)),
@@ -137,7 +146,7 @@ private:
           [this, topic_name, type_name](std::shared_ptr<rclcpp::SerializedMessage> message) {
             onMessage(topic_name, type_name, message);
           });
-        get_node_topics_interface()->add_subscription(subscription, nullptr);
+        get_node_topics_interface()->add_subscription(subscription, subscription_callback_group_);
         {
           std::lock_guard<std::mutex> lock(subscriptions_mutex_);
           subscriptions_.emplace(topic_name, subscription);
@@ -222,6 +231,8 @@ private:
   std::string output_dir_;
   std::string bag_uri_;
   int discovery_period_ms_{1000};
+  int executor_threads_{4};
+  rclcpp::CallbackGroup::SharedPtr subscription_callback_group_;
   std::size_t queue_capacity_{20000};
   std::unique_ptr<rosbag2_cpp::writers::SequentialWriter> writer_;
   rclcpp::TimerBase::SharedPtr discovery_timer_;
@@ -240,7 +251,11 @@ private:
 int main(int argc, char ** argv) {
   rclcpp::init(argc, argv);
   try {
-    rclcpp::spin(std::make_shared<FastRosbagRecorder>());
+    auto node = std::make_shared<FastRosbagRecorder>();
+    rclcpp::executors::MultiThreadedExecutor executor(
+      rclcpp::ExecutorOptions(), static_cast<std::size_t>(node->get_parameter("executor_threads").as_int()));
+    executor.add_node(node);
+    executor.spin();
   } catch (const std::exception & error) {
     RCLCPP_FATAL(rclcpp::get_logger("fast_rosbag_recorder"), "%s", error.what());
     rclcpp::shutdown();
